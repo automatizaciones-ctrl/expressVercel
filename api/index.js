@@ -12,9 +12,38 @@ const connectDB = async () => {
     throw new Error('MONGODB_URI no está definida');
   }
 
-  if (mongoose.connection.readyState >= 1) return;
+  if (mongoose.connection.readyState === 1) return;
 
-  await mongoose.connect(process.env.MONGODB_URI);
+  // Reutiliza la misma conexión entre invocaciones de Vercel y limita el pool
+  // para no agotar el límite de conexiones del cluster de Atlas.
+  if (!global._mongoosePromise) {
+    global._mongoosePromise = mongoose.connect(process.env.MONGODB_URI, {
+      maxPoolSize: 5,
+      minPoolSize: 0,
+      maxIdleTimeMS: 10000,
+      serverSelectionTimeoutMS: 5000
+    }).catch((err) => {
+      global._mongoosePromise = null;
+      throw err;
+    });
+  }
+  await global._mongoosePromise;
+};
+
+// Las reseñas importadas guardan created_at como texto "d/m/aaaa H:MM" (hora Argentina).
+// Las creadas desde el sitio lo guardan como Date. Se normaliza todo a Date.
+const parseFecha = (v) => {
+  if (v instanceof Date) return v;
+  if (typeof v === 'string') {
+    const m = v.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s+(\d{1,2}):(\d{2}))?/);
+    if (m) {
+      const [, d, mo, y, h = '0', mi = '0'] = m;
+      return new Date(Date.UTC(+y, +mo - 1, +d, +h + 3, +mi));
+    }
+    const f = new Date(v);
+    if (!isNaN(f)) return f;
+  }
+  return null;
 };
 
 const ReviewSchema = new mongoose.Schema({
@@ -35,7 +64,14 @@ const Review = mongoose.models.Review || mongoose.model('Review', ReviewSchema);
 app.get('/api/reviews/:sku', async (req, res) => {
   try {
     await connectDB();
-    const reviews = await Review.find({ sku: req.params.sku }).sort({ created_at: -1 });
+    const docs = await Review.collection
+      .find({ sku: String(req.params.sku) })
+      .project({ sku: 1, reviewer_name: 1, rating: 1, title: 1, body: 1, verified: 1, created_at: 1 })
+      .limit(500)
+      .toArray();
+    const reviews = docs
+      .map((d) => ({ ...d, created_at: parseFecha(d.created_at) }))
+      .sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
     res.json(reviews);
   } catch (error) {
     res.status(500).json({ error: 'Error obteniendo reseñas' });
