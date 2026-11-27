@@ -2,32 +2,81 @@
 /**
  * Widget de Reseñas de Clientes (Compatible con ES5 para GTM)
  * Se encarga de extraer el SKU de la página, consultar la API de MongoDB (Vercel),
- * renderizar las tarjetas de reseñas y manejar el formulario de envío (POST).
+ * renderizar las tarjetas de reseñas con PAGINACIÓN (4 por página) y manejar el formulario de envío (POST).
  */
 (function () {
   // 1. Obtener el SKU de la página
-  var skuElement = document.querySelector(".cod");
-  if (!skuElement) {
-    console.error("GTM: No se encontró el elemento con clase .cod");
-    return;
-  }
-  var currentSku = skuElement.innerText.trim().slice(0, -2);
+  // Evita que el widget se active dos veces en la misma página
+  if (window.__gtmResenasActivo) return;
+  window.__gtmResenasActivo = true;
+  var currentSku = null;
 
   // 2. Tu API real en Vercel
-  var apiUrl = 'https://express-vercel-delta-blush.vercel.app/api/reviews';
+  var apiUrl = 'https://carters-reviews.vercel.app/api/reviews';
 
-  // 3. Consultar la API (GET)
-  fetch(apiUrl + '/' + currentSku)
-    .then(function(response) {
-      if (!response.ok) throw new Error("Error en la respuesta del servidor");
-      return response.json();
-    })
-    .then(function(dbReviews) {
-      renderizarWidget(dbReviews, currentSku);
-    })
-    .catch(function(error) {
-      console.error('GTM Error al cargar reseñas de la API:', error);
-    });
+  // 3. Constante de paginación
+  var REVIEWS_PER_PAGE = 4;
+  // 3b. Filtro de fechas: no mostrar reseñas con fecha futura (hoy = fecha actual en Uruguay).
+  // La API (resenas-api) ya devuelve created_at con la fecha correcta en formato ISO,
+  // así que acá solo se descartan las reseñas con fecha posterior a hoy.
+  function ymdUY(d) {
+    var p = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Montevideo' }).format(d).split('-');
+    return (+p[0]) * 10000 + (+p[1]) * 100 + (+p[2]);
+  }
+
+  function filtrarPorFecha(reviews) {
+    if (!reviews || !reviews.length) return [];
+    var hoy = ymdUY(new Date());
+    var resultado = [];
+    for (var i = 0; i < reviews.length; i++) {
+      var r = reviews[i];
+      var d = new Date(r.created_at);
+      if (isNaN(d)) continue;
+      if (ymdUY(d) > hoy) continue; // fecha futura: todavía no se muestra
+      resultado.push(r);
+    }
+    return resultado;
+  }
+
+  // 4. Consultar la API (GET)
+  // 4. Detectar el producto actual. La web abre productos desde el listado SIN recargar la página,
+  // así que se revisa cada segundo si cambió el producto y se vuelve a armar el widget.
+  function skuActual() {
+    var el = document.querySelector('#fichaProducto .cod') || document.querySelector('.cod');
+    if (!el) return null;
+    var t = (el.innerText || el.textContent || '').trim();
+    return t.length > 2 ? t.slice(0, -2) : null;
+  }
+  var cargandoSku = null;
+  var fallos = {};
+  function revisarProducto() {
+    var sku = skuActual();
+    if (!sku) return;
+    var actual = document.getElementById('gtm-review-widget');
+    if (actual && actual.getAttribute('data-sku') === sku) return;
+    if (actual && actual.parentNode) actual.parentNode.removeChild(actual);
+    if (cargandoSku === sku) return;
+    if ((fallos[sku] || 0) >= 3) return;
+    cargandoSku = sku;
+    currentSku = sku;
+    fetch(apiUrl + '/' + sku)
+      .then(function(response) {
+        if (!response.ok) throw new Error('Error en la respuesta del servidor');
+        return response.json();
+      })
+      .then(function(dbReviews) {
+        cargandoSku = null;
+        if (skuActual() !== sku || document.getElementById('gtm-review-widget')) return;
+        renderizarWidget(filtrarPorFecha(dbReviews), sku);
+      })
+      .catch(function(error) {
+        cargandoSku = null;
+        fallos[sku] = (fallos[sku] || 0) + 1;
+        console.error('GTM Error al cargar reseñas de la API:', error);
+      });
+  }
+  revisarProducto();
+  setInterval(revisarProducto, 1000);
 
   /**
    * @typedef {Object} ReviewData
@@ -41,15 +90,14 @@
 
   /**
    * Construye e inyecta el HTML del widget en el DOM basándose en los datos de la API.
-   * * @param {ReviewData[]} productReviews - Array de reseñas devueltas por la base de datos.
+   * Implementa paginación de 4 reseñas por página.
+   * @param {ReviewData[]} productReviews - Array de reseñas devueltas por la base de datos.
    * @param {string} sku - SKU del producto actual.
    */
   function renderizarWidget(productReviews, sku) {
     var isFallback = productReviews.length === 0;
-    
-    /** * @type {ReviewData[]}
-     * Array de respaldo para mostrar si el producto actual no tiene reseñas.
-     */
+
+    /** @type {ReviewData[]} */
     var fallbackData = [
       { rating: 4, title: 'Buen producto', body: 'Le queda perfecto a mi sobrina, es un buen producto, lo recomiendo ampliamente.', sku: '3U468610', created_at: '2026-02-01T00:00:00Z', reviewer_name: 'Maria A.' },
       { rating: 4, title: 'Pantalones de acuerdo', body: 'Los compré antes de leer las reseñas; pensé que los pantalones serían muy gruesos y abrigados. Resultó que no pesan nada.', sku: '3U101010', created_at: '2026-02-01T00:00:00Z', reviewer_name: 'Gloria J.' },
@@ -61,32 +109,33 @@
 
     /**
      * Extrae un número determinado de reseñas al azar de un array.
-     * * @param {ReviewData[]} arr - Array original de reseñas.
-     * @param {number} num - Cantidad de reseñas aleatorias a devolver.
-     * @returns {ReviewData[]} Sub-array con las reseñas seleccionadas.
      */
     function getRandomReviews(arr, num) {
       var shuffled = arr.slice(0).sort(function() { return 0.5 - Math.random() });
       return shuffled.slice(0, num);
     }
 
-    // Determinar qué datos renderizar (los del producto o el fallback aleatorio)
-    var displayReviews = isFallback ? getRandomReviews(fallbackData, 4) : productReviews;
+    // Determinar el dataset completo a paginar
+    // En fallback: usamos las 6 de respaldo barajadas (paginables a 4 + 2)
+    // En real: usamos todas las del producto
+    var allReviews = isFallback ? getRandomReviews(fallbackData, fallbackData.length) : productReviews;
 
     // Calcular promedio (solo si hay reseñas reales)
     var avgRating = 0;
-    if (!isFallback && displayReviews.length > 0) {
+    if (!isFallback && allReviews.length > 0) {
       var sum = 0;
-      for (var i = 0; i < displayReviews.length; i++) {
-        sum += displayReviews[i].rating;
+      for (var i = 0; i < allReviews.length; i++) {
+        sum += allReviews[i].rating;
       }
-      avgRating = (sum / displayReviews.length).toFixed(1);
+      avgRating = (sum / allReviews.length).toFixed(1);
     }
+
+    // Cálculos de paginación
+    var totalPages = Math.ceil(allReviews.length / REVIEWS_PER_PAGE);
+    var currentPage = 0; // índice base 0
 
     /**
      * Devuelve una representación visual de estrellas (★/☆).
-     * * @param {number|string} rating - La calificación de 1 a 5.
-     * @returns {string} Cadena de texto con los caracteres de las estrellas.
      */
     function getStarsHtml(rating) {
       var r = parseInt(rating) || 0;
@@ -106,12 +155,14 @@
       ".gtm-empty-state-call p { font-size: 16px; margin-bottom: 15px; color: #000; }\n" +
       ".gtm-write-review-btn { background-color: #00A9E0; color: white; border: none; padding: 12px 30px; border-radius: 25px; font-size: 15px; font-weight: 600; cursor: pointer; transition: background-color 0.2s; }\n" +
       ".gtm-write-review-btn:hover { background-color: #0090c0; }\n" +
-      ".gtm-other-products-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }\n" +
+      ".gtm-other-products-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; flex-wrap: wrap; gap: 10px; }\n" +
       ".gtm-other-products-title { font-size: 20px; font-weight: 700; color: #000; margin: 0; }\n" +
-      ".gtm-carousel-arrows { display: flex; gap: 10px; }\n" +
-      ".gtm-arrow-btn { width: 40px; height: 40px; border-radius: 50%; border: 1px solid #00A9E0; background: white; color: #000; font-size: 18px; display: flex; align-items: center; justify-content: center; cursor: pointer; }\n" +
-      ".gtm-arrow-btn:hover { background: #f0f9fc; }\n" +
-      ".gtm-review-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px; }\n" +
+      ".gtm-carousel-arrows { display: flex; gap: 10px; align-items: center; }\n" +
+      ".gtm-page-indicator { font-size: 14px; color: #666; margin: 0 8px; min-width: 50px; text-align: center; }\n" +
+      ".gtm-arrow-btn { width: 40px; height: 40px; border-radius: 50%; border: 1px solid #00A9E0; background: white; color: #000; font-size: 18px; display: flex; align-items: center; justify-content: center; cursor: pointer; transition: all 0.2s; }\n" +
+      ".gtm-arrow-btn:hover:not(:disabled) { background: #f0f9fc; }\n" +
+      ".gtm-arrow-btn:disabled { opacity: 0.4; cursor: not-allowed; border-color: #ccc; }\n" +
+      ".gtm-review-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px; transition: opacity 0.2s ease; }\n" +
       "@media (max-width: 992px) { .gtm-review-grid { grid-template-columns: repeat(2, 1fr); } }\n" +
       "@media (max-width: 600px) { .gtm-review-grid { display: flex; overflow-x: auto; scroll-snap-type: x mandatory; padding-bottom: 10px; } .gtm-review-card { min-width: 85vw; scroll-snap-align: start; } }\n" +
       ".gtm-review-card { background-color: #fcfcfc; border: 1px solid #eaeaea; border-radius: 8px; padding: 20px; display: flex; flex-direction: column; gap: 10px; }\n" +
@@ -123,7 +174,7 @@
       ".gtm-card-title { font-weight: 700; margin: 0; font-size: 18px; color: #000; }\n" +
       ".gtm-card-body { font-size: 14px; line-height: 1.5; color: #333; margin: 0; flex-grow: 1; }\n" +
       ".gtm-card-product-ref { background-color: #e6f6f9; border-radius: 12px; padding: 15px; display: flex; align-items: center; gap: 15px; margin-top: 15px; }\n" +
-      ".gtm-ref-img-placeholder { width: 40px; height: 50px; background-color: #ccc; border-radius: 4px; flex-shrink: 0; background-image: url('https://cdn-icons-png.flaticon.com/512/1173/1173130.png'); background-size: cover; background-position: center; opacity: 0.5;}\n" +
+      ".gtm-ref-img-placeholder { width: 40px; height: 50px; background-color: #ccc; border-radius: 4px; flex-shrink: 0; background-image: url('data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2064%2064%27%3E%3Ccircle%20cx%3D%2715%27%20cy%3D%2717%27%20r%3D%279%27%20fill%3D%27%238a6a52%27%2F%3E%3Ccircle%20cx%3D%2749%27%20cy%3D%2717%27%20r%3D%279%27%20fill%3D%27%238a6a52%27%2F%3E%3Ccircle%20cx%3D%2715%27%20cy%3D%2717%27%20r%3D%274.5%27%20fill%3D%27%23d9b99b%27%2F%3E%3Ccircle%20cx%3D%2749%27%20cy%3D%2717%27%20r%3D%274.5%27%20fill%3D%27%23d9b99b%27%2F%3E%3Ccircle%20cx%3D%2732%27%20cy%3D%2735%27%20r%3D%2721%27%20fill%3D%27%238a6a52%27%2F%3E%3Cellipse%20cx%3D%2732%27%20cy%3D%2743%27%20rx%3D%2710%27%20ry%3D%278%27%20fill%3D%27%23d9b99b%27%2F%3E%3Ccircle%20cx%3D%2724.5%27%20cy%3D%2731%27%20r%3D%272.8%27%20fill%3D%27%233b2a20%27%2F%3E%3Ccircle%20cx%3D%2739.5%27%20cy%3D%2731%27%20r%3D%272.8%27%20fill%3D%27%233b2a20%27%2F%3E%3Cellipse%20cx%3D%2732%27%20cy%3D%2739.5%27%20rx%3D%274%27%20ry%3D%273%27%20fill%3D%27%233b2a20%27%2F%3E%3Cpath%20d%3D%27M28.5%2045%20Q32%2048%2035.5%2045%27%20stroke%3D%27%233b2a20%27%20stroke-width%3D%271.6%27%20fill%3D%27none%27%20stroke-linecap%3D%27round%27%2F%3E%3C%2Fsvg%3E'); background-size: contain; background-position: center; opacity: 0.5;}\n" +
       ".gtm-ref-text { display: flex; flex-direction: column; font-size: 13px; }\n" +
       ".gtm-ref-label { color: #777; }\n" +
       ".gtm-ref-name { color: #000; text-decoration: underline; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 150px; }\n" +
@@ -144,8 +195,65 @@
       ".gtm-submit-review-btn { background-color: #00A9E0; color: white; border: none; padding: 12px; border-radius: 25px; font-size: 16px; font-weight: 600; cursor: pointer; width: 100%; margin-top: 10px; transition: background-color 0.2s; }";
     document.head.appendChild(style);
 
-    // Construcción del HTML
+    /**
+     * Genera el HTML de las tarjetas para una página específica.
+     * @param {number} pageIndex - Índice de la página (base 0).
+     * @returns {string} HTML de las tarjetas de esa página.
+     */
+    function buildCardsHtml(pageIndex) {
+      var startIdx = pageIndex * REVIEWS_PER_PAGE;
+      var endIdx = Math.min(startIdx + REVIEWS_PER_PAGE, allReviews.length);
+      var cardsHtml = '';
+
+      for (var i = startIdx; i < endIdx; i++) {
+        var review = allReviews[i];
+        var rRating = review.rating;
+        var rTitle = review.title;
+        var rBody = review.body;
+        var rSku = review.sku;
+        var rName = review.reviewer_name || "Cliente Verificado";
+
+        var dateObj = new Date(review.created_at);
+        var rDateStr = !isNaN(dateObj) ? dateObj.toLocaleDateString('es-UY', { year: 'numeric', month: '2-digit', day: '2-digit', timeZone: 'America/Montevideo' }) : "Reciente";
+
+        cardsHtml += '<div class="gtm-review-card">' +
+                  '<div class="gtm-card-rating">' + getStarsHtml(rRating) + '</div>' +
+                  '<div class="gtm-card-meta-top">' +
+                    '<span class="gtm-card-author">' + rName + '</span>' +
+                    '<span class="gtm-card-verified">Verificado</span>' +
+                  '</div>' +
+                  '<div class="gtm-card-date">' + rDateStr + '</div>' +
+                  '<h3 class="gtm-card-title">' + rTitle + '</h3>' +
+                  '<p class="gtm-card-body">' + rBody + '</p>';
+
+        if (isFallback) {
+          cardsHtml += '<div class="gtm-card-product-ref">' +
+                    '<div class="gtm-ref-img-placeholder"></div>' +
+                    '<div class="gtm-ref-text">' +
+                      '<span class="gtm-ref-label">Reseña para</span>' +
+                      '<span class="gtm-ref-name">Ref. ' + rSku + '</span>' +
+                    '</div>' +
+                  '</div>';
+        }
+
+        cardsHtml += '</div>';
+      }
+
+      return cardsHtml;
+    }
+
+    // Construcción del HTML inicial
     var html = '<h2 class="gtm-main-title">Reseñas de Clientes</h2>';
+
+    // Header con paginación (solo se muestra si hay más de 1 página)
+    var arrowsHtml = '';
+    if (totalPages > 1) {
+      arrowsHtml = '<div class="gtm-carousel-arrows">' +
+                     '<button class="gtm-arrow-btn" id="gtm-prev-btn" aria-label="Anterior">❮</button>' +
+                     '<span class="gtm-page-indicator" id="gtm-page-indicator">1 / ' + totalPages + '</span>' +
+                     '<button class="gtm-arrow-btn" id="gtm-next-btn" aria-label="Siguiente">❯</button>' +
+                   '</div>';
+    }
 
     if (isFallback) {
       html += '<div class="gtm-empty-state-call">' +
@@ -154,58 +262,23 @@
               '</div>' +
               '<div class="gtm-other-products-header">' +
                 '<h3 class="gtm-other-products-title">Reseñas para otros productos</h3>' +
-                '<div class="gtm-carousel-arrows">' +
-                  '<button class="gtm-arrow-btn">❮</button>' +
-                  '<button class="gtm-arrow-btn">❯</button>' +
-                '</div>' +
+                arrowsHtml +
               '</div>';
     } else {
       html += '<div class="gtm-other-products-header">' +
                 '<div style="display:flex; gap:15px; align-items:center;">' +
                   '<span style="font-size:20px; font-weight:bold;">' + avgRating + '</span>' +
-                  '<span style="font-size:14px; color:#666;">' + displayReviews.length + ' reseñas</span>' +
+                  '<span style="font-size:14px; color:#666;">' + allReviews.length + ' reseñas</span>' +
                 '</div>' +
-                '<button class="gtm-write-review-btn" id="write-review-btn">Escribir una reseña</button>' +
+                '<div style="display:flex; gap:15px; align-items:center; flex-wrap:wrap;">' +
+                  arrowsHtml +
+                  '<button class="gtm-write-review-btn" id="write-review-btn">Escribir una reseña</button>' +
+                '</div>' +
               '</div>';
     }
 
-    html += '<div class="gtm-review-grid">';
-
-    for (var i = 0; i < displayReviews.length; i++) {
-      var review = displayReviews[i];
-      var rRating = review.rating;
-      var rTitle = review.title;
-      var rBody = review.body;
-      var rSku = review.sku;
-      var rName = review.reviewer_name || "Cliente Verificado";
-
-      var dateObj = new Date(review.created_at);
-      var rDateStr = !isNaN(dateObj) ? dateObj.toLocaleDateString('es-UY', { year: 'numeric', month: '2-digit', day: '2-digit' }) : "Reciente";
-
-      html += '<div class="gtm-review-card">' +
-                '<div class="gtm-card-rating">' + getStarsHtml(rRating) + '</div>' +
-                '<div class="gtm-card-meta-top">' +
-                  '<span class="gtm-card-author">' + rName + '</span>' +
-                  '<span class="gtm-card-verified">Verificado</span>' +
-                '</div>' +
-                '<div class="gtm-card-date">' + rDateStr + '</div>' +
-                '<h3 class="gtm-card-title">' + rTitle + '</h3>' +
-                '<p class="gtm-card-body">' + rBody + '</p>';
-
-      if (isFallback) {
-        html += '<div class="gtm-card-product-ref">' +
-                  '<div class="gtm-ref-img-placeholder"></div>' +
-                  '<div class="gtm-ref-text">' +
-                    '<span class="gtm-ref-label">Reseña para</span>' +
-                    '<span class="gtm-ref-name">Ref. ' + rSku + '</span>' +
-                  '</div>' +
-                '</div>';
-      }
-
-      html += '</div>';
-    }
-
-    html += '</div>'; // Fin gtm-review-grid
+    // Grid de reseñas (página inicial)
+    html += '<div class="gtm-review-grid" id="gtm-review-grid">' + buildCardsHtml(0) + '</div>';
 
     // Añadir Modal
     html += '<div class="gtm-modal-overlay" id="write-review-modal">' +
@@ -242,6 +315,7 @@
 
     var container = document.createElement('div');
     container.id = 'gtm-review-widget';
+    container.setAttribute('data-sku', sku);
     container.className = 'gtm-review-widget-container';
     container.innerHTML = html;
 
@@ -258,12 +332,55 @@
       }
     }
 
-    // Eventos y Lógica de POST (Crear nueva reseña en MongoDB)
+    /**
+     * Actualiza el grid mostrando la página solicitada y refresca el estado de los botones.
+     * @param {number} newPage - Índice de la nueva página (base 0).
+     */
+    function updatePage(newPage) {
+      if (newPage < 0 || newPage >= totalPages) return;
+      currentPage = newPage;
+
+      var grid = document.getElementById('gtm-review-grid');
+      var indicator = document.getElementById('gtm-page-indicator');
+      var prevBtn = document.getElementById('gtm-prev-btn');
+      var nextBtn = document.getElementById('gtm-next-btn');
+
+      if (grid) {
+        // Pequeña transición de opacidad para suavizar el cambio
+        grid.style.opacity = '0.3';
+        setTimeout(function() {
+          grid.innerHTML = buildCardsHtml(currentPage);
+          grid.style.opacity = '1';
+        }, 150);
+      }
+
+      if (indicator) indicator.textContent = (currentPage + 1) + ' / ' + totalPages;
+      if (prevBtn) prevBtn.disabled = (currentPage === 0);
+      if (nextBtn) nextBtn.disabled = (currentPage === totalPages - 1);
+    }
+
+    // Eventos y Lógica de POST
     setTimeout(function() {
       var writeBtn = document.getElementById('write-review-btn');
       var modal = document.getElementById('write-review-modal');
       var closeModal = document.getElementById('close-modal');
       var reviewForm = document.getElementById('submit-review-form');
+      var prevBtn = document.getElementById('gtm-prev-btn');
+      var nextBtn = document.getElementById('gtm-next-btn');
+
+      // Estado inicial de las flechas
+      if (prevBtn) {
+        prevBtn.disabled = true; // empezamos en página 0
+        prevBtn.addEventListener('click', function() {
+          updatePage(currentPage - 1);
+        });
+      }
+      if (nextBtn) {
+        if (totalPages <= 1) nextBtn.disabled = true;
+        nextBtn.addEventListener('click', function() {
+          updatePage(currentPage + 1);
+        });
+      }
 
       if (writeBtn) {
         writeBtn.addEventListener('click', function(e) {
@@ -285,9 +402,9 @@
       if (reviewForm) {
         reviewForm.addEventListener('submit', function(e) {
           e.preventDefault();
-          
+
           var ratingEl = document.querySelector('input[name="rating"]:checked');
-          
+
           var newReviewData = {
             sku: sku,
             rating: ratingEl ? parseInt(ratingEl.value) : 5,
