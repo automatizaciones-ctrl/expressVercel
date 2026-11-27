@@ -4,7 +4,7 @@ const cors = require('cors');
 
 const app = express();
 
-app.use(cors());
+app.use(cors({ origin: ['https://carters.com.uy', 'https://www.carters.com.uy', 'https://cartuytest.fenicio.com.uy'] }));
 app.use(express.json());
 
 const connectDB = async () => {
@@ -65,7 +65,7 @@ app.get('/api/reviews/:sku', async (req, res) => {
   try {
     await connectDB();
     const docs = await Review.collection
-      .find({ sku: String(req.params.sku) })
+      .find({ sku: String(req.params.sku), rating: { $gte: 4 } })
       .project({ sku: 1, reviewer_name: 1, rating: 1, title: 1, body: 1, verified: 1, created_at: 1 })
       .limit(500)
       .toArray();
